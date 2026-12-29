@@ -1,6 +1,7 @@
 use etagere::AtlasAllocator;
 use parking_lot::Mutex;
 use windows::Win32::Graphics::{
+    Direct3D::D3D_FEATURE_LEVEL_10_1,
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
         ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
@@ -27,6 +28,21 @@ const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
     height: DevicePixels(16384),
 };
 
+// Arke: feature level 10.x hardware caps 2D textures at 8192; asking for more
+// fails texture creation on such a GPU.
+const MAX_ATLAS_SIZE_10_X: Size<DevicePixels> = Size {
+    width: DevicePixels(8192),
+    height: DevicePixels(8192),
+};
+
+fn max_atlas_size(device: &ID3D11Device) -> Size<DevicePixels> {
+    if unsafe { device.GetFeatureLevel() }.0 <= D3D_FEATURE_LEVEL_10_1.0 {
+        MAX_ATLAS_SIZE_10_X
+    } else {
+        MAX_ATLAS_SIZE
+    }
+}
+
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
@@ -37,6 +53,7 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
 pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
 
 struct DirectXAtlasTextures {
+    max_atlas_size: Size<DevicePixels>,
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
@@ -59,6 +76,7 @@ struct DirectXAtlasTexture {
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
         DirectXAtlas(Mutex::new(AtlasState::new(DirectXAtlasTextures {
+            max_atlas_size: max_atlas_size(device),
             device: device.clone(),
             device_context: device_context.clone(),
             monochrome_textures: Default::default(),
@@ -87,6 +105,7 @@ impl DirectXAtlas {
     ) {
         let mut lock = self.0.lock();
         lock.clear(|textures| {
+            textures.max_atlas_size = max_atlas_size(device);
             textures.device = device.clone();
             textures.device_context = device_context.clone();
             textures.monochrome_textures = AtlasTextureList::default();
@@ -177,8 +196,8 @@ impl DirectXAtlasTextures {
     ) -> Option<AtlasTile> {
         if size.width.0 <= 0
             || size.height.0 <= 0
-            || size.width > MAX_ATLAS_SIZE.width
-            || size.height > MAX_ATLAS_SIZE.height
+            || size.width > self.max_atlas_size.width
+            || size.height > self.max_atlas_size.height
         {
             return None;
         }
@@ -212,7 +231,7 @@ impl DirectXAtlasTextures {
         is_image: bool,
     ) -> Option<&mut DirectXAtlasTexture> {
         let size = if dedicated {
-            min_size.min(&MAX_ATLAS_SIZE)
+            min_size.min(&self.max_atlas_size)
         } else {
             DEFAULT_ATLAS_SIZE
         };

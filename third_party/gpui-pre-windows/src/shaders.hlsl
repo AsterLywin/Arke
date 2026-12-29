@@ -960,7 +960,21 @@ float blurred_rounded_rect(float2 center_to_point, PreparedBlurredRoundedRect pr
 
     float d_neg = min(max(p0.x, p0.y), 0.);
     float d = d_pos + d_neg - r1;
-    return scale * (erf7(s_inv * (min_edge + d)) - erf7(s_inv * d));
+    // Arke: erf7 saturates past +-3 (within 1e-4 of +-1), so deep inside the
+    // shadow the alpha is the constant 2 * scale and far outside it is 0.
+    // A large blurred shadow (the window's paper shadow) covers most of the
+    // window with that constant interior; skipping the two erf7 evaluations
+    // there keeps the same appearance for a fraction of the fill cost, which
+    // matters most when rasterization runs on the CPU (WARP).
+    float scaled_d = s_inv * d;
+    if (scaled_d < -3.) {
+        float scaled_far = s_inv * (min_edge + d);
+        return scale * ((scaled_far > 3. ? 1. : erf7(scaled_far)) + 1.);
+    }
+    if (scaled_d > 3.) {
+        return 0.;
+    }
+    return scale * (erf7(s_inv * (min_edge + d)) - erf7(scaled_d));
 }
 
 ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {

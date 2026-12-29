@@ -5,8 +5,8 @@ use windows::Win32::{
     Foundation::HMODULE,
     Graphics::{
         Direct3D::{
-            D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+            D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
+            D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
         },
         Direct3D11::{
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
@@ -68,11 +68,39 @@ pub(crate) struct DirectXDevices {
 
 impl DirectXDevices {
     pub(crate) fn new() -> Result<Self> {
+        let (devices, feature_level) = Self::create(false)?;
+        if feature_level != D3D_FEATURE_LEVEL_10_0 {
+            return Ok(devices);
+        }
+        // Arke: a DirectX 10.0 device is only trusted once the renderer's
+        // pipelines exist on it; an old driver may accept the device and then
+        // refuse a shader or blend state. Validate now, while falling back is
+        // still possible: on any failure, remake the devices on WARP exactly
+        // as before 10.0 support, instead of failing to open a window.
+        let validated = {
+            let mut cached = devices.shaders.lock();
+            ShaderCache::fill(&mut cached, &devices.device).map(|_| ())
+        };
+        match validated {
+            Ok(()) => Ok(devices),
+            Err(error) => {
+                log::warn!(
+                    "DirectX 10.0 device can't make the renderer's pipelines ({error:#}); \
+                     falling back to WARP"
+                );
+                drop(devices);
+                Ok(Self::create(true)?.0)
+            }
+        }
+    }
+
+    fn create(force_warp: bool) -> Result<(Self, D3D_FEATURE_LEVEL)> {
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =
             get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
         let (adapter, device, device_context, feature_level) =
-            get_adapter(&dxgi_factory, debug_layer_available).context("Getting DXGI adapter")?;
+            get_adapter(&dxgi_factory, debug_layer_available, force_warp)
+                .context("Getting DXGI adapter")?;
         match feature_level {
             D3D_FEATURE_LEVEL_11_1 => {
                 log::info!("Created device with Direct3D 11.1 feature level.")
@@ -82,6 +110,9 @@ impl DirectXDevices {
             }
             D3D_FEATURE_LEVEL_10_1 => {
                 log::info!("Created device with Direct3D 10.1 feature level.")
+            }
+            D3D_FEATURE_LEVEL_10_0 => {
+                log::info!("Created device with Direct3D 10.0 feature level.")
             }
             _ => unreachable!(),
         }
@@ -94,13 +125,16 @@ impl DirectXDevices {
             );
         }
 
-        Ok(Self {
-            adapter,
-            dxgi_factory,
-            device,
-            device_context,
-            shaders: Arc::new(ShaderCache::default()),
-        })
+        Ok((
+            Self {
+                adapter,
+                dxgi_factory,
+                device,
+                device_context,
+                shaders: Arc::new(ShaderCache::default()),
+            },
+            feature_level,
+        ))
     }
 
     /// Arke: gives back the memory the driver still holds for windows that are gone, keeping the
@@ -300,6 +334,7 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
 fn get_adapter(
     dxgi_factory: &IDXGIFactory6,
     debug_layer_available: bool,
+    force_warp: bool,
 ) -> Result<(
     IDXGIAdapter1,
     ID3D11Device,
@@ -309,7 +344,7 @@ fn get_adapter(
     // Arke: a development aid, not a setting (see `third_party/README.md`): with
     // `ARKE_RENDER_WARP` set, the device is made on the software adapter, to measure what a
     // graphics driver costs in memory, threads and handles and what drawing without it costs.
-    if std::env::var_os("ARKE_RENDER_WARP").is_some() {
+    if force_warp || std::env::var_os("ARKE_RENDER_WARP").is_some() {
         match warp_adapter(dxgi_factory, debug_layer_available) {
             Ok(found) => return Ok(found),
             Err(error) => log::warn!("ARKE_RENDER_WARP is set but WARP can't be used: {error:#}"),
@@ -390,6 +425,14 @@ fn get_device(
                 D3D_FEATURE_LEVEL_11_1,
                 D3D_FEATURE_LEVEL_11_0,
                 D3D_FEATURE_LEVEL_10_1,
+                // Arke: DirectX 10.0 hardware (e.g. GeForce 8400 GS) otherwise
+                // fails device creation and silently lands on WARP, rasterizing
+                // the whole window on the CPU. The shaders are SM4.0 and use no
+                // 10.1-only features, so such a GPU can render for real; the
+                // structured-buffer capability check below still gates it, and
+                // `DirectXDevices::new` falls back to WARP if pipeline creation
+                // fails on a 10.0 device.
+                D3D_FEATURE_LEVEL_10_0,
             ]),
             D3D11_SDK_VERSION,
             Some(&mut device),
