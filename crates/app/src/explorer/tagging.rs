@@ -352,6 +352,12 @@ impl Explorer {
             (since.elapsed().as_secs_f32() / crate::motion::FAST.as_secs_f32()).min(1.)
         });
         let folder = arke_core::path::key(root);
+        // Nothing tagged directly in this folder and no glow to fade rows by: no row can show
+        // anything, so skip the per-row path-key building and lookups entirely (the common
+        // case once the user has tagged anything anywhere).
+        if dark && !folder.is_empty() && items.directly_in(&folder).next().is_none() {
+            return Vec::new();
+        }
         let mut inside = self.tagging.inside.borrow_mut();
         let of = (items.revision(), glow.now.clone());
         if inside.of != of {

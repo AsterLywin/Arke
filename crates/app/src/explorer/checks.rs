@@ -67,8 +67,26 @@ pub(crate) fn check_box(state: Check, visible: bool) -> gpui::Div {
 }
 
 /// The name of the group a row or tile makes, so its box and wash show while the pointer is on it.
+/// Interned by index: this is built two or three times per visible row per frame, and the
+/// names never change, so formatting and allocating them every frame is pure waste on a
+/// slow CPU. The cache only grows to the largest list drawn.
 pub(crate) fn item_group(ix: usize) -> SharedString {
-    SharedString::from(format!("item-{ix}"))
+    thread_local! {
+        static GROUPS: std::cell::RefCell<Vec<SharedString>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    GROUPS.with(|groups| {
+        let mut groups = groups.borrow_mut();
+        if groups.len() <= ix {
+            groups.resize_with(ix + 1, || SharedString::from(""));
+            for (i, name) in groups.iter_mut().enumerate() {
+                if name.is_empty() {
+                    *name = SharedString::from(format!("item-{i}"));
+                }
+            }
+        }
+        groups[ix].clone()
+    })
 }
 
 /// A list whose items can be picked with check boxes.

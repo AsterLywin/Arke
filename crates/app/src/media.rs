@@ -974,6 +974,10 @@ pub(crate) struct MediaStore {
     stale_icons: HashMap<MediaKey, bool>,
     /// Compressed thumbnails were decoded on the UI thread this frame (eviction is due after it).
     decoded_in_frame: bool,
+    /// Deadline for this frame's UI-thread thumbnail decoding, shared by every `want` call in
+    /// the frame (grouped lists and split panes ask several times; each used to get its own
+    /// budget, so one frame could spend several times [`SYNC_DECODE`] decoding).
+    sync_decode_deadline: Option<Instant>,
     /// The loaders are told what is wanted at the end of the next frame even if it didn't change
     /// (the thumbnail host couldn't be asked, and may start now).
     resend: bool,
@@ -1890,7 +1894,20 @@ impl MediaStore {
         thumb_cache().count_in_background();
         let task = cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv_async().await {
-                if this.update(cx, |this, cx| this.handle(event, cx)).is_err() {
+                // Everything already queued goes in together, with one redraw at the end:
+                // during a scroll thumbnails stream in staggered, and on a slow CPU each
+                // arrival handled on its own costs a full window frame.
+                let mut events = vec![event];
+                while let Ok(event) = rx.try_recv() {
+                    events.push(event);
+                }
+                let done = this.update(cx, |this, cx| {
+                    for event in events {
+                        this.handle(event, cx, false);
+                    }
+                    cx.notify();
+                });
+                if done.is_err() {
                     break;
                 }
             }
@@ -1926,6 +1943,7 @@ impl MediaStore {
             net_thumbs,
             stale_icons: HashMap::new(),
             decoded_in_frame: false,
+            sync_decode_deadline: None,
             resend: false,
             local_disk: HashMap::new(),
             local_pending: HashSet::new(),
@@ -1941,7 +1959,7 @@ impl MediaStore {
         }
     }
 
-    fn handle(&mut self, event: MediaEvent, cx: &mut Context<Self>) {
+    fn handle(&mut self, event: MediaEvent, cx: &mut Context<Self>, notify: bool) {
         match event {
             MediaEvent::Loaded(key, thumb) => {
                 self.net_read_ended(&key, cx);
@@ -1997,7 +2015,7 @@ impl MediaStore {
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(wait).await;
                     let _ = this.update(cx, |this, cx| {
-                        this.handle(MediaEvent::Unavailable(key), cx);
+                        this.handle(MediaEvent::Unavailable(key), cx, true);
                     });
                 })
                 .detach();
@@ -2020,7 +2038,9 @@ impl MediaStore {
                 self.mount_points = Some(points);
             }
         }
-        cx.notify();
+        if notify {
+            cx.notify();
+        }
     }
 
     fn insert(&mut self, key: MediaKey, thumb: Option<Thumbnail>) {
@@ -2202,7 +2222,7 @@ impl MediaStore {
         thumb: Option<Thumbnail>,
         cx: &mut Context<Self>,
     ) {
-        self.handle(MediaEvent::Loaded(key, thumb), cx);
+        self.handle(MediaEvent::Loaded(key, thumb), cx, true);
     }
 
     /// The decoded images held now: their bytes (counted as they are stored) and how many, for
@@ -2446,9 +2466,11 @@ impl MediaStore {
     /// them in the same frame.
     pub(crate) fn want(&mut self, view: EntityId, keys: Vec<MediaKey>, cx: &mut Context<Self>) {
         self.open_frame(cx);
-        let start = Instant::now();
+        let deadline = *self
+            .sync_decode_deadline
+            .get_or_insert_with(|| Instant::now() + SYNC_DECODE);
         for key in &keys {
-            if start.elapsed() > SYNC_DECODE {
+            if Instant::now() >= deadline {
                 break;
             }
             if !key.kind.is_picture() || self.decoded.contains(key) {
@@ -2494,6 +2516,7 @@ impl MediaStore {
         let changed = self.pins.end_frame();
         let resend = std::mem::take(&mut self.resend);
         let decoded = std::mem::take(&mut self.decoded_in_frame);
+        self.sync_decode_deadline = None;
         if changed || resend {
             self.apply_wanted();
         }
